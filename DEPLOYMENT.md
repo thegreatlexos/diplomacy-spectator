@@ -76,8 +76,12 @@ psql -U diplomacy -d diplomacy_ai -c "SELECT COUNT(*) FROM games;"
 ```bash
 cd /var/www/diplomacy-spectator/backend
 
-# Install dependencies
-pip3 install -r requirements.txt
+# Install uv (if not already installed)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Setup virtual environment
+uv venv
+uv pip install fastapi 'uvicorn[standard]' psycopg2-binary python-dotenv pydantic
 
 # Create .env
 cat > .env << EOF
@@ -86,6 +90,7 @@ CORS_ORIGINS=https://yourdomain.com,http://yourdomain.com
 EOF
 
 # Test backend
+source .venv/bin/activate
 python3 main.py
 # Press Ctrl+C after verifying it starts
 ```
@@ -174,9 +179,9 @@ After=network.target postgresql.service
 Type=simple
 User=www-data
 WorkingDirectory=/var/www/diplomacy-spectator/backend
-Environment="PATH=/usr/bin"
+Environment="PATH=/var/www/diplomacy-spectator/backend/.venv/bin:/usr/bin"
 EnvironmentFile=/var/www/diplomacy-spectator/backend/.env
-ExecStart=/usr/bin/python3 main.py
+ExecStart=/var/www/diplomacy-spectator/backend/.venv/bin/python main.py
 Restart=always
 RestartSec=10
 

@@ -23,7 +23,7 @@ Terminal-aesthetic web platform for viewing AI-played Diplomacy games with inter
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.12+ with [uv](https://github.com/astral-sh/uv) package manager
 - Node.js 18+
 - PostgreSQL 14+
 
@@ -60,15 +60,28 @@ python3 generate_events.py --db-url "postgresql://user@localhost/diplomacy_ai"
 4. **Backend**
 ```bash
 cd backend
-pip install -r requirements.txt
+
+# Setup with uv
+uv venv
+uv pip install fastapi 'uvicorn[standard]' psycopg2-binary python-dotenv pydantic ruff
 
 # Create .env
 echo "DATABASE_URL=postgresql://user@localhost/diplomacy_ai" > .env
 echo "CORS_ORIGINS=http://localhost:5173" >> .env
 
 # Run
-python3 main.py
+source .venv/bin/activate  # or: .venv\Scripts\activate on Windows
+python main.py
 # Backend runs on http://localhost:8000
+```
+
+**Code quality checks:**
+```bash
+# Lint
+uv run ruff check .
+
+# Format
+uv run ruff format .
 ```
 
 5. **Frontend**
@@ -77,6 +90,18 @@ cd frontend
 npm install
 npm run dev
 # Frontend runs on http://localhost:5173
+```
+
+**Code quality checks:**
+```bash
+# Type check
+npm run check
+
+# Lint
+npm run lint
+
+# Format
+npm run format
 ```
 
 ## VPS Deployment
