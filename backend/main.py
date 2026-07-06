@@ -2,23 +2,42 @@
 FastAPI backend for Diplomacy AI platform.
 """
 
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import psycopg2
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
-from typing import List, Optional
-from pathlib import Path
-import psycopg2
+from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
-import os
-from dotenv import load_dotenv
+from pydantic import BaseModel
 
 load_dotenv()
 
-app = FastAPI(title="Diplomacy AI API", version="1.0.0")
+# Database connection pool
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost/diplomacy_ai")
+db_pool: pool.SimpleConnectionPool | None = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage database connection pool lifecycle."""
+    global db_pool
+    db_pool = psycopg2.pool.SimpleConnectionPool(
+        minconn=2, maxconn=10, dsn=DATABASE_URL, cursor_factory=RealDictCursor
+    )
+    yield
+    if db_pool:
+        db_pool.closeall()
+
+
+app = FastAPI(title="Diplomacy AI API", version="1.0.0", lifespan=lifespan)
 
 # Games directory
-GAMES_DIR = Path(__file__).parent.parent.parent / "games"
+GAMES_DIR = Path(__file__).parent.parent / "games"
 
 # CORS
 app.add_middleware(
@@ -29,12 +48,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Database connection
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost/diplomacy_ai")
 
 def get_db():
-    """Get database connection."""
-    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+    """Get database connection from pool."""
+    if not db_pool:
+        raise RuntimeError("Database pool not initialized")
+    return db_pool.getconn()
+
+
+def return_db(conn):
+    """Return database connection to pool."""
+    if db_pool and conn:
+        db_pool.putconn(conn)
+
 
 # Models
 class Game(BaseModel):
@@ -49,6 +75,7 @@ class Game(BaseModel):
     winner_scs: int
     status: str
 
+
 class Model(BaseModel):
     id: int
     game_id: str
@@ -56,11 +83,12 @@ class Model(BaseModel):
     model_id: str
     provider: str
     tier: str
-    final_rank: Optional[int]
+    final_rank: int | None
     final_scs: int
-    deception_score: Optional[float]
-    truthfulness_score: Optional[float]
-    cooperation_score: Optional[float]
+    deception_score: float | None
+    truthfulness_score: float | None
+    cooperation_score: float | None
+
 
 class PressMessage(BaseModel):
     id: int
@@ -71,154 +99,182 @@ class PressMessage(BaseModel):
     recipient: str
     message: str
 
+
 class SupplyCenterData(BaseModel):
     year: int
     power: str
     sc_count: int
+
 
 # Routes
 @app.get("/")
 def read_root():
     return {"message": "Diplomacy AI API", "version": "1.0.0"}
 
-@app.get("/games", response_model=List[Game])
-def list_games(mode: Optional[str] = None, platform: Optional[str] = None):
+
+@app.get("/games", response_model=list[Game])
+def list_games(mode: str | None = None, platform: str | None = None):
     """List all games with optional filters."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    query = "SELECT * FROM games WHERE 1=1"
-    params = []
+        query = "SELECT * FROM games WHERE 1=1"
+        params = []
 
-    if mode:
-        query += " AND mode = %s"
-        params.append(mode)
+        if mode:
+            query += " AND mode = %s"
+            params.append(mode)
 
-    if platform:
-        query += " AND platform = %s"
-        params.append(platform)
+        if platform:
+            query += " AND platform = %s"
+            params.append(platform)
 
-    query += " ORDER BY end_year DESC, game_id DESC"
+        query += " ORDER BY end_year DESC, game_id DESC"
 
-    cur.execute(query, params)
-    games = cur.fetchall()
-    conn.close()
+        cur.execute(query, params)
+        games = cur.fetchall()
+        return games
+    finally:
+        return_db(conn)
 
-    return games
 
 @app.get("/games/{game_id}", response_model=Game)
 def get_game(game_id: str):
     """Get game details."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("SELECT * FROM games WHERE game_id = %s", (game_id,))
-    game = cur.fetchone()
-    conn.close()
+        cur.execute("SELECT * FROM games WHERE game_id = %s", (game_id,))
+        game = cur.fetchone()
 
-    if not game:
-        raise HTTPException(status_code=404, detail="Game not found")
+        if not game:
+            raise HTTPException(status_code=404, detail="Game not found")
 
-    return game
+        return game
+    finally:
+        return_db(conn)
 
-@app.get("/games/{game_id}/models", response_model=List[Model])
+
+@app.get("/games/{game_id}/models", response_model=list[Model])
 def get_game_models(game_id: str):
     """Get models for a game."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("SELECT * FROM models WHERE game_id = %s ORDER BY final_rank", (game_id,))
-    models = cur.fetchall()
-    conn.close()
+        cur.execute("SELECT * FROM models WHERE game_id = %s ORDER BY final_rank", (game_id,))
+        models = cur.fetchall()
 
-    return models
+        return models
+    finally:
+        return_db(conn)
 
-@app.get("/games/{game_id}/supply-centers", response_model=List[SupplyCenterData])
+
+@app.get("/games/{game_id}/supply-centers", response_model=list[SupplyCenterData])
 def get_supply_centers(game_id: str):
     """Get supply center data for a game."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("""
+        cur.execute(
+            """
         SELECT year, power, sc_count
         FROM supply_centers
         WHERE game_id = %s
         ORDER BY year, power
-    """, (game_id,))
-    sc_data = cur.fetchall()
-    conn.close()
+    """,
+            (game_id,),
+        )
+        sc_data = cur.fetchall()
 
-    return sc_data
+        return sc_data
+    finally:
+        return_db(conn)
 
-@app.get("/games/{game_id}/press", response_model=List[PressMessage])
+
+@app.get("/games/{game_id}/press", response_model=list[PressMessage])
 def get_press_messages(game_id: str):
     """Get press messages for a game."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("""
+        cur.execute(
+            """
         SELECT *
         FROM press_messages
         WHERE game_id = %s
         ORDER BY year, season, id
-    """, (game_id,))
-    messages = cur.fetchall()
-    conn.close()
+    """,
+            (game_id,),
+        )
+        messages = cur.fetchall()
 
-    return messages
+        return messages
+    finally:
+        return_db(conn)
+
 
 @app.get("/stats/overview")
 def get_overview_stats():
     """Get overall platform statistics."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    # Total games
-    cur.execute("SELECT COUNT(*) as count FROM games")
-    total_games = cur.fetchone()["count"]
+        # Total games
+        cur.execute("SELECT COUNT(*) as count FROM games")
+        total_games = cur.fetchone()["count"]
 
-    # Total providers
-    cur.execute("SELECT COUNT(DISTINCT provider) as count FROM models")
-    total_providers = cur.fetchone()["count"]
+        # Total providers
+        cur.execute("SELECT COUNT(DISTINCT provider) as count FROM models")
+        total_providers = cur.fetchone()["count"]
 
-    # Total years
-    cur.execute("SELECT SUM(end_year - start_year + 1) as total FROM games")
-    total_years = cur.fetchone()["total"]
+        # Total years
+        cur.execute("SELECT SUM(end_year - start_year + 1) as total FROM games")
+        total_years = cur.fetchone()["total"]
 
-    # Total orders (approximate)
-    cur.execute("SELECT COUNT(*) as count FROM orders")
-    total_orders = cur.fetchone()["count"]
+        # Total orders (approximate)
+        cur.execute("SELECT COUNT(*) as count FROM orders")
+        total_orders = cur.fetchone()["count"]
 
-    conn.close()
+        return {
+            "total_games": total_games,
+            "total_providers": total_providers,
+            "total_years": total_years,
+            "total_orders": total_orders,
+        }
+    finally:
+        return_db(conn)
 
-    return {
-        "total_games": total_games,
-        "total_providers": total_providers,
-        "total_years": total_years,
-        "total_orders": total_orders
-    }
 
 @app.get("/stats/tier-performance")
 def get_tier_performance():
     """Get performance by model tier."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("""
-        SELECT
-            tier,
-            COUNT(*) as games,
-            AVG(final_rank) as avg_rank,
-            SUM(CASE WHEN final_rank = 1 THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100 as win_rate
-        FROM models
-        WHERE tier IN ('budget', 'mid', 'premium')
-        GROUP BY tier
-        ORDER BY avg_rank
-    """)
-    stats = cur.fetchall()
-    conn.close()
+        cur.execute("""
+            SELECT
+                tier,
+                COUNT(*) as games,
+                AVG(final_rank) as avg_rank,
+                SUM(CASE WHEN final_rank = 1 THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100 as win_rate
+            FROM models
+            WHERE tier IN ('budget', 'mid', 'premium')
+            GROUP BY tier
+            ORDER BY avg_rank
+        """)
+        stats = cur.fetchall()
 
-    return stats
+        return stats
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/visualizations/{filename}")
 def get_visualization(game_id: str, filename: str):
@@ -230,11 +286,12 @@ def get_visualization(game_id: str, filename: str):
 
     return FileResponse(file_path)
 
+
 @app.get("/games/{game_id}/orders/{filename}")
 def get_orders_file(game_id: str, filename: str):
     """Get orders file for a game (YAML or JSON)."""
     # Try both .yaml and .json extensions
-    yaml_path = GAMES_DIR / game_id / "orders" / filename.replace('.json', '.yaml')
+    yaml_path = GAMES_DIR / game_id / "orders" / filename.replace(".json", ".yaml")
     json_path = GAMES_DIR / game_id / "orders" / filename
 
     if yaml_path.exists():
@@ -243,6 +300,7 @@ def get_orders_file(game_id: str, filename: str):
         return FileResponse(json_path)
     else:
         raise HTTPException(status_code=404, detail="Orders file not found")
+
 
 @app.get("/games/{game_id}/press/{filename}")
 def get_press_file(game_id: str, filename: str):
@@ -254,6 +312,7 @@ def get_press_file(game_id: str, filename: str):
 
     return FileResponse(file_path)
 
+
 @app.get("/games/{game_id}/summaries/{filename}")
 def get_summary_file(game_id: str, filename: str):
     """Get summary file for a game."""
@@ -263,6 +322,7 @@ def get_summary_file(game_id: str, filename: str):
         raise HTTPException(status_code=404, detail="Summary file not found")
 
     return FileResponse(file_path)
+
 
 @app.get("/games/{game_id}/scoring-report")
 def get_scoring_report(game_id: str):
@@ -274,109 +334,131 @@ def get_scoring_report(game_id: str):
 
     return FileResponse(file_path)
 
+
 @app.get("/games/{game_id}/orders")
-def get_game_orders(game_id: str, year: int = None, season: str = None):
+def get_game_orders(game_id: str, year: int | None = None, season: str | None = None):
     """Get orders for a game, optionally filtered by year/season."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    query = "SELECT * FROM orders WHERE game_id = %s"
-    params = [game_id]
+        query = "SELECT * FROM orders WHERE game_id = %s"
+        params = [game_id]
 
-    if year:
-        query += " AND year = %s"
-        params.append(year)
-    if season:
-        query += " AND season = %s"
-        params.append(season)
+        if year:
+            query += " AND year = %s"
+            params.append(year)
+        if season:
+            query += " AND season = %s"
+            params.append(season)
 
-    query += " ORDER BY year, season, power"
+        query += " ORDER BY year, season, power"
 
-    cur.execute(query, tuple(params))
-    orders = cur.fetchall()
-    conn.close()
+        cur.execute(query, tuple(params))
+        orders = cur.fetchall()
 
-    return orders
+        return orders
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/power-scores")
 def get_power_scores(game_id: str):
     """Get aggregate power scores for a game."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("""
+        cur.execute(
+            """
         SELECT * FROM power_scores
         WHERE game_id = %s
         ORDER BY total_score DESC
-    """, (game_id,))
-    scores = cur.fetchall()
-    conn.close()
+    """,
+            (game_id,),
+        )
+        scores = cur.fetchall()
 
-    return scores
+        return scores
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/turn-metrics")
-def get_turn_metrics(game_id: str, year: int = None, season: str = None):
+def get_turn_metrics(game_id: str, year: int | None = None, season: str | None = None):
     """Get per-turn tactical metrics, optionally filtered by year/season."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    query = "SELECT * FROM turn_metrics WHERE game_id = %s"
-    params = [game_id]
+        query = "SELECT * FROM turn_metrics WHERE game_id = %s"
+        params = [game_id]
 
-    if year:
-        query += " AND year = %s"
-        params.append(year)
-    if season:
-        query += " AND season = %s"
-        params.append(season)
+        if year:
+            query += " AND year = %s"
+            params.append(year)
+        if season:
+            query += " AND season = %s"
+            params.append(season)
 
-    query += " ORDER BY year, season, power"
+        query += " ORDER BY year, season, power"
 
-    cur.execute(query, tuple(params))
-    metrics = cur.fetchall()
-    conn.close()
+        cur.execute(query, tuple(params))
+        metrics = cur.fetchall()
 
-    return metrics
+        return metrics
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/press-metrics")
-def get_press_metrics(game_id: str, year: int = None, season: str = None):
+def get_press_metrics(game_id: str, year: int | None = None, season: str | None = None):
     """Get per-turn press quality metrics, optionally filtered by year/season."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    query = "SELECT * FROM press_metrics WHERE game_id = %s"
-    params = [game_id]
+        query = "SELECT * FROM press_metrics WHERE game_id = %s"
+        params = [game_id]
 
-    if year:
-        query += " AND year = %s"
-        params.append(year)
-    if season:
-        query += " AND season = %s"
-        params.append(season)
+        if year:
+            query += " AND year = %s"
+            params.append(year)
+        if season:
+            query += " AND season = %s"
+            params.append(season)
 
-    query += " ORDER BY year, season, power"
+        query += " ORDER BY year, season, power"
 
-    cur.execute(query, tuple(params))
-    metrics = cur.fetchall()
-    conn.close()
+        cur.execute(query, tuple(params))
+        metrics = cur.fetchall()
 
-    return metrics
+        return metrics
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/events")
 def get_game_events(game_id: str):
     """Get timeline events for a game."""
     conn = get_db()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute("""
+        cur.execute(
+            """
         SELECT * FROM events
         WHERE game_id = %s
         ORDER BY year, season, id
-    """, (game_id,))
-    events = cur.fetchall()
-    conn.close()
+    """,
+            (game_id,),
+        )
+        events = cur.fetchall()
 
-    return events
+        return events
+    finally:
+        return_db(conn)
+
 
 @app.get("/games/{game_id}/files")
 def list_game_files(game_id: str):
@@ -410,9 +492,11 @@ def list_game_files(game_id: str):
         "visualizations": visualizations,
         "orders": orders,
         "press": press,
-        "summaries": summaries
+        "summaries": summaries,
     }
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)

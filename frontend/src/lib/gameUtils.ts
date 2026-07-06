@@ -110,7 +110,7 @@ export function generateGameTitle(game: any, models?: any[]): string {
   return `${winner} vs The World`;
 }
 
-export function generateGameDescription(game: any, models?: any[]): string {
+export function generateGameDescription(game: any, _models?: any[]): string {
   const duration = game.end_year - game.start_year + 1;
   const mode = game.mode === 'press' ? 'Full Diplomacy' : 'Gunboat';
 
